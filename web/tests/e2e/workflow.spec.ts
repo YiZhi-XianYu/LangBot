@@ -986,7 +986,7 @@ test('schedule targets and the send step pick chats, or keep a variable', async 
   await expect(panel.getByTestId('template-field')).toHaveCount(1);
 });
 
-for (const source of ['node', 'model']) {
+for (const source of ['node', 'model', 'advanced']) {
   test(`a legacy workflow level from the ${source} can be reset without changing its model`, async ({
     page,
   }) => {
@@ -1002,6 +1002,10 @@ for (const source of ['node', 'model']) {
                 name: 'old-alias',
                 provider_uuid: 'custom',
                 provider: { uuid: 'custom', name: 'Custom' },
+                extra_args:
+                  source === 'advanced'
+                    ? { reasoning_config: { level: 'high' } }
+                    : {},
                 reasoning_config: {
                   level: source === 'model' ? 'high' : 'provider_default',
                 },

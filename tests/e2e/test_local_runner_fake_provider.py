@@ -1452,6 +1452,7 @@ def test_qq_and_mixed_inputs_only_send_selected_bytes(local_agent, monkeypatch):
     from langbot.pkg.box.runner import RunnerBoxService
     from langbot.pkg.platform.adapters.qqofficial.event_converter import QQOfficialEventConverter
     from langbot.pkg.platform.botmgr import RuntimeBot
+    from langbot.pkg.storage.artifacts import ArtifactError
     from langbot.pkg.utils import image
     from langbot_plugin.api.entities.builtin.platform import message as platform_message
     from langbot_plugin.api.entities.builtin.runner.input import InputAttachment
@@ -1465,11 +1466,16 @@ def test_qq_and_mixed_inputs_only_send_selected_bytes(local_agent, monkeypatch):
     bind = AsyncMock(side_effect=AssertionError('Unexpected sandbox acquisition'))
     monkeypatch.setattr(RunnerBoxService, 'bind', bind)
     reads = []
+    refusals = []
     read = RunInputs.read_content
 
     async def observed(self, ap, query, run_id, context, ref, **options):
         reads.append(ref)
-        return await read(self, ap, query, run_id, context, ref, **options)
+        try:
+            return await read(self, ap, query, run_id, context, ref, **options)
+        except ArtifactError as exc:
+            refusals.append((ref, exc.error_code))
+            raise
 
     monkeypatch.setattr(RunInputs, 'read_content', observed)
 
@@ -1479,6 +1485,7 @@ def test_qq_and_mixed_inputs_only_send_selected_bytes(local_agent, monkeypatch):
 
         async def select(event, selected, expected, payloads):
             reads.clear()
+            refusals.clear()
             start = len(fake._invoke_payloads)
 
             def choose(**kwargs):
@@ -1494,7 +1501,7 @@ def test_qq_and_mixed_inputs_only_send_selected_bytes(local_agent, monkeypatch):
             fake.queue_llm_responses(choose, 'Done.')
             await run_turn(ap, event, binding)
             first, second = fake._invoke_payloads[start:]
-            for invocation, wanted in ((first, []), (second, [expected])):
+            for invocation, wanted in ((first, []), (second, [expected] if expected else [])):
                 media = [
                     part.image_base64 or part.file_base64
                     for msg in invocation['messages']
@@ -1504,7 +1511,11 @@ def test_qq_and_mixed_inputs_only_send_selected_bytes(local_agent, monkeypatch):
                 ]
                 assert media == wanted
             assert reads == [selected]
-            assert all(payload not in str(second['messages']) for payload in payloads if payload not in expected)
+            # With no transcription service, native WAV reads are refused. No other file can substitute for it.
+            assert refusals == ([] if expected else [(selected, 'artifact_read_unsupported')])
+            assert all(
+                payload not in str(second['messages']) for payload in payloads if payload not in (expected or '')
+            )
 
         for kind in ('C2C_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE', 'GROUP_AT_MESSAGE_CREATE'):
             for caption in ('', 'look here'):
@@ -1535,7 +1546,11 @@ def test_qq_and_mixed_inputs_only_send_selected_bytes(local_agent, monkeypatch):
             wav.setparams((1, 2, 8000, 0, 'NONE', ''))
             wav.writeframes(b'\x00\x00' * 160)
         payloads = [base64.b64encode(data).decode() for data in (pdf.data, png.data, audio.getvalue())]
-        for selected, expected in [('att-2', image_uri), ('att-1', 'data:application/pdf;base64,' + payloads[0])]:
+        for selected, expected in [
+            ('att-2', image_uri),
+            ('att-1', 'data:application/pdf;base64,' + payloads[0]),
+            ('att-3', None),
+        ]:
             key = f'mixed-{selected}'
             event = make_event(event_id=key, conversation_id=key, text='Read one of the three files.')
             event.input.attachments = [
@@ -1546,5 +1561,47 @@ def test_qq_and_mixed_inputs_only_send_selected_bytes(local_agent, monkeypatch):
             await select(event, selected, expected, payloads)
         bind.assert_not_awaited()
         _assert_tool_schemas_counted(fake)
+
+    local_agent.run(probe)
+
+
+def test_local_runner_keeps_authorized_tools_when_primary_rejects_them(local_agent, monkeypatch):
+    """A tool refusal before output allows the configured fallback to complete the same task."""
+    from langbot.pkg.provider.modelmgr.errors import RequesterError
+    from tests.e2e.utils.local_agent import FAKE_PROVIDER_UUID
+
+    async def probe(ap):
+        fake = await inject_llm_model(ap)
+        ctx = await ap.plugin_connector._current_execution_context()
+        fallback = await ap.llm_model_service.create_llm_model(
+            ctx,
+            {'provider_uuid': FAKE_PROVIDER_UUID, 'name': 'backup', 'extra_args': {}, 'context_length': 8192},
+            auto_set_to_default_pipeline=False,
+        )
+        try:
+            mgr = inject_fake_tools(ap, monkeypatch)
+            seen = []
+
+            def respond(model, funcs, **kwargs):
+                seen.append((model.model_entity.uuid, [tool.name for tool in funcs]))
+                if model.model_entity.uuid == FAKE_MODEL_UUID:
+                    raise RequesterError('Tool calls rejected', code='unsupported_tools', status_code=400)
+                return scripted_tool_call() if not mgr.calls else 'Done.'
+
+            fake.queue_llm_responses(respond, respond, respond)
+            event = make_event(event_id='tools-fallback', conversation_id='tools-fallback', text='Look up alpha.')
+            binding = make_binding(
+                allowed_tool_names=[E2E_TOOL_NAME],
+                runner_config={'model': {'primary': FAKE_MODEL_UUID, 'fallbacks': [fallback]}, 'box-enabled': False},
+            )
+            binding.resource_policy.allowed_model_uuids.append(fallback)
+            result = await run_turn(ap, event, binding)
+            assert [uuid for uuid, _ in seen] == [FAKE_MODEL_UUID, fallback, fallback]
+            assert all(E2E_TOOL_NAME in names and 'exec' not in names for _, names in seen)
+            assert mgr.calls == [{'name': E2E_TOOL_NAME, 'parameters': {'query': 'alpha'}}]
+            assert message_text(result[-1]) == 'Done.'
+            _assert_tool_schemas_counted(fake)
+        finally:
+            await ap.llm_model_service.delete_llm_model(ctx, fallback)
 
     local_agent.run(probe)

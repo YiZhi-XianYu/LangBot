@@ -1,5 +1,8 @@
 import { hasModelReasoningAbility } from '../../reasoning/model-reasoning';
-import { ResetReasoningLevel } from '../../reasoning/ReasoningLevelPicker';
+import {
+  ResetReasoningLevel,
+  savedReasoningLevel,
+} from '../../reasoning/ReasoningLevelPicker';
 import { useState, useEffect } from 'react';
 import { Trash2, Check, BrainCircuit } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -71,12 +74,8 @@ function convertExtraArgsToArray(extraArgs?: object): ExtraArg[] {
     } else if (typeof value === 'boolean') {
       type = 'boolean';
       stringValue = String(value);
-    } else if (
-      value !== null &&
-      typeof value === 'object' &&
-      !Array.isArray(value)
-    ) {
-      type = 'object';
+    } else if (typeof value === 'object') {
+      type = value === null || Array.isArray(value) ? 'json' : 'object';
       stringValue = JSON.stringify(value, null, 2);
     } else {
       stringValue = String(value);
@@ -111,7 +110,11 @@ export default function ModelItem({
   const savedReasoning =
     (modelType === 'llm' && (model as LLMModel).reasoning_config) ||
     DEFAULT_REASONING_CONFIG;
-  const [editReasoning, setEditReasoning] = useState(savedReasoning);
+  const level = savedReasoningLevel(model as LLMModel);
+  const resetLevel =
+    level === 'provider_default' ? savedReasoning.level : level;
+  const [didReset, setDidReset] = useState(false);
+  const editReasoning = didReset ? DEFAULT_REASONING_CONFIG : savedReasoning;
   const [editName, setEditName] = useState(model.name);
   const [editContextLength, setEditContextLength] = useState(
     modelType === 'llm' && (model as LLMModel).context_length
@@ -128,7 +131,7 @@ export default function ModelItem({
   useEffect(() => {
     if (isEditOpen) {
       setEditName(model.name);
-      setEditReasoning(savedReasoning);
+      setDidReset(false);
       setEditContextLength(
         modelType === 'llm' && (model as LLMModel).context_length
           ? String((model as LLMModel).context_length)
@@ -312,20 +315,23 @@ export default function ModelItem({
 
           {canSaveModel &&
             modelType === 'llm' &&
-            savedReasoning.level !== 'provider_default' && (
+            resetLevel !== 'provider_default' && (
               <div className="flex flex-col items-start gap-2">
                 <span className="text-sm font-medium">
                   {t('models.reasoningLevel')}
                 </span>
-                {editReasoning.level === 'provider_default' ? (
+                {didReset ? (
                   <span className="text-sm">
                     {t('models.reasoningLevels.providerDefault')}
                   </span>
                 ) : (
                   <ResetReasoningLevel
-                    value={editReasoning.level}
+                    value={resetLevel}
                     onReset={() => {
-                      setEditReasoning(DEFAULT_REASONING_CONFIG);
+                      setDidReset(true);
+                      setEditExtraArgs((args) =>
+                        args.filter((arg) => arg.key !== 'reasoning_config'),
+                      );
                       onResetTestResult();
                     }}
                   />

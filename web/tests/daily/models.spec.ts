@@ -298,11 +298,30 @@ test('scan a local catalogue and import only the selected models once', async ({
   expect(await gatewayModels(page, 'embedding')).toEqual(['catalogue-vector']);
   expect(await gatewayModels(page, 'rerank')).toEqual(['catalogue-score']);
   expect(await gatewayModels(page, 'tts')).not.toContain('catalogue-voice');
-  expect(await gatewayModels(page, 'llm')).toEqual(['catalogue-chat']);
+  const catalogue = await api(
+    page.request,
+    'GET',
+    modelRoot + 'llm?provider_uuid=' + gatewayId,
+  );
+  expect(catalogue.models).toMatchObject([{ name: 'catalogue-chat' }]);
   await page.keyboard.press('Escape');
+  // A custom alias can still have a legacy level in advanced parameters.
+  const extra = { stop: ['end', 'stop'], seed: null, temperature: 0.3 };
+  await api(
+    page.request,
+    'PUT',
+    modelRoot + 'llm/' + catalogue.models[0].uuid,
+    {
+      extra_args: { ...extra, reasoning_config: { level: 'high' } },
+    },
+  );
+  await page.reload();
   const card = provider(page);
   await button(card, 'Expand').click();
   await modelRow(card, 'catalogue-chat').click();
+  await editor
+    .getByRole('button', { name: /High.*Use provider default/ })
+    .click();
   await editor.getByPlaceholder('Model Name').fill('renamed-chat');
   const edited = page.waitForRequest(
     (r) =>
@@ -329,7 +348,9 @@ test('scan a local catalogue and import only the selected models once', async ({
     modelRoot + 'llm/' + models[0].uuid,
   );
   for (const item of [models[0], model]) {
+    expect(item.extra_args).toEqual(extra);
     expect(item).toMatchObject({
+      uuid: catalogue.models[0].uuid,
       name: 'renamed-chat',
       provider_uuid: gatewayId,
       reasoning_config: { level: 'provider_default' },

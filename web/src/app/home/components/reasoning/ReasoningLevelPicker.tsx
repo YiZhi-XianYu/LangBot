@@ -1,6 +1,6 @@
 import { BrainCircuit, ChevronDown, ChevronRight } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { ReasoningLevel } from '@/app/infra/entities/api';
+import type { LLMModel, ReasoningLevel } from '@/app/infra/entities/api';
 import { Button } from '@/components/ui/button';
 import {
   Popover,
@@ -20,6 +20,26 @@ export const REASONING_LEVELS: ReasoningLevel[] = [
   'xhigh',
   'max',
 ];
+
+// Mirror resolve_reasoning_config when there is no per-call override.
+export function savedReasoningLevel(model?: LLMModel): ReasoningLevel {
+  const args = model?.extra_args;
+  if (args && typeof args === 'object' && 'reasoning_config' in args) {
+    const config = args.reasoning_config;
+    if (config && typeof config === 'object') {
+      if ('level' in config) {
+        return (
+          REASONING_LEVELS.find((level) => level === config.level) ??
+          'provider_default'
+        );
+      }
+      if ('budget_tokens' in config && config.budget_tokens != null)
+        return 'enabled';
+    }
+    return 'provider_default';
+  }
+  return model?.reasoning_config?.level ?? 'provider_default';
+}
 
 export const REASONING_LEVEL_LABEL_KEYS: Record<ReasoningLevel, string> = {
   provider_default: 'models.reasoningLevels.providerDefault',
