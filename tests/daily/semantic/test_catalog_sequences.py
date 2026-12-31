@@ -243,3 +243,42 @@ def replay(path):
 )
 class TestCatalogHistory(Catalog.TestCase):
     settings = settings(semantic_examples, stateful_step_count=10)
+
+
+@pytest.mark.contract('semantic_workflow_model_history')
+async def test_import_keeps_default_and_dispatches_by_preserved_id_after_restart(tmp_path):
+    path = tmp_path / 'import.db'
+    async with _workflow(path=path) as (ap, _):
+        service = ap.llm_model_service
+        original = await service.create_llm_model(
+            CTX, {'name': 'original', 'provider_uuid': 'primary'}, auto_set_to_default_pipeline=False
+        )
+        await service.set_starred_model(CTX, original)
+        assert await service.get_default_model(CTX) == original
+        imported = await service.create_llm_model(
+            CTX,
+            {
+                'name': 'imported',
+                'uuid': KEYS[0],
+                'provider_uuid': 'backup',
+                'abilities': ['vision', 'reasoning'],
+                'llm_abilities': ['func_call'],
+                'context_length': 32000,
+            },
+            preserve_uuid=True,
+            auto_set_to_default_pipeline=False,
+        )
+        assert imported == KEYS[0]
+        assert await service.get_default_model(CTX) == original
+
+    async with _workflow(path=path) as (ap, invoke):
+        assert await ap.llm_model_service.get_default_model(CTX) == original
+        saved = await ap.llm_model_service.get_llm_model(CTX, KEYS[0])
+        assert saved['context_length'] == 32000 and saved['provider_uuid'] == 'backup'
+        assert not {'abilities', 'llm_abilities'} & saved.keys()
+        await _ask(invoke, original, 'first')
+        await _ask(invoke, KEYS[0], 'second')
+        assert [(url, name) for url, name, _ in ap.calls] == [
+            ('https://primary.invalid', 'original'),
+            ('https://backup.invalid', 'imported'),
+        ]

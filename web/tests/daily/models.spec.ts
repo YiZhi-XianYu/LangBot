@@ -267,7 +267,17 @@ test('scan a local catalogue and import only the selected models once', async ({
       .getByText(name, { exact: true })
       .locator('../..')
       .getByRole('checkbox');
+  const scanResponse = page.waitForResponse((r) =>
+    new URL(r.url()).pathname.endsWith('/scan-models'),
+  );
   await scan.click();
+  const scanned = (await (await scanResponse).json()).data.models.find(
+    (item: { name: string }) => item.name === 'catalogue-chat',
+  );
+  expect(scanned).toMatchObject({ type: 'llm' });
+  expect(scanned).not.toHaveProperty('abilities');
+  expect(scanned).not.toHaveProperty('llm_abilities');
+  await select('catalogue-chat').check();
   await select('catalogue-vector').check();
   await select('catalogue-score').check();
   await expect(select('catalogue-voice')).not.toBeChecked();
@@ -275,7 +285,11 @@ test('scan a local catalogue and import only the selected models once', async ({
   await expect(editor).toHaveCount(0);
   await page.reload();
   await scan.click();
-  for (const name of ['catalogue-vector', 'catalogue-score']) {
+  for (const name of [
+    'catalogue-chat',
+    'catalogue-vector',
+    'catalogue-score',
+  ]) {
     await expect(select(name)).toBeChecked();
     await expect(select(name)).toBeDisabled();
   }
@@ -284,6 +298,45 @@ test('scan a local catalogue and import only the selected models once', async ({
   expect(await gatewayModels(page, 'embedding')).toEqual(['catalogue-vector']);
   expect(await gatewayModels(page, 'rerank')).toEqual(['catalogue-score']);
   expect(await gatewayModels(page, 'tts')).not.toContain('catalogue-voice');
+  expect(await gatewayModels(page, 'llm')).toEqual(['catalogue-chat']);
+  await page.keyboard.press('Escape');
+  const card = provider(page);
+  await button(card, 'Expand').click();
+  await modelRow(card, 'catalogue-chat').click();
+  await editor.getByPlaceholder('Model Name').fill('renamed-chat');
+  const edited = page.waitForRequest(
+    (r) =>
+      r.method() === 'PUT' &&
+      new URL(r.url()).pathname.startsWith(modelRoot + 'llm/'),
+  );
+  await button(editor, 'Save').click();
+  const body = (await edited).postDataJSON();
+  expect(body).not.toHaveProperty('abilities');
+  expect(body).not.toHaveProperty('llm_abilities');
+  await expect(editor).toHaveCount(0);
+  await page.reload();
+  await button(card, 'Expand').click();
+  await expect(modelRow(card, 'renamed-chat')).toBeVisible();
+  const { models } = await api(
+    page.request,
+    'GET',
+    modelRoot + 'llm?provider_uuid=' + gatewayId,
+  );
+  expect(models).toHaveLength(1);
+  const { model } = await api(
+    page.request,
+    'GET',
+    modelRoot + 'llm/' + models[0].uuid,
+  );
+  for (const item of [models[0], model]) {
+    expect(item).toMatchObject({
+      name: 'renamed-chat',
+      provider_uuid: gatewayId,
+      reasoning_config: { level: 'provider_default' },
+    });
+    expect(item).not.toHaveProperty('abilities');
+    expect(item).not.toHaveProperty('llm_abilities');
+  }
 });
 
 test('switch the starred chat model and clear it after reload', async ({

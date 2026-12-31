@@ -1437,3 +1437,114 @@ def test_local_runner_retries_native_pdf_as_text(local_agent, phase):
         assert len(results) == 1 and marker in str(results[0].content) and 'text_only' in str(results[0].content)
 
     local_agent.run(probe)
+
+
+@pytest.mark.contract('agent_image_selection')
+def test_qq_and_mixed_inputs_only_send_selected_bytes(local_agent, monkeypatch):
+    """Convert QQ events and run the installed LocalAgent with an offline provider."""
+    import base64
+    import io
+    import wave
+    from unittest.mock import AsyncMock
+
+    from langbot.libs.qq_official_api.qqofficialevent import QQOfficialEvent
+    from langbot.pkg.agent.runner.run_inputs import RunInputs
+    from langbot.pkg.box.runner import RunnerBoxService
+    from langbot.pkg.platform.adapters.qqofficial.event_converter import QQOfficialEventConverter
+    from langbot.pkg.platform.botmgr import RuntimeBot
+    from langbot.pkg.utils import image
+    from langbot_plugin.api.entities.builtin.platform import message as platform_message
+    from langbot_plugin.api.entities.builtin.runner.input import InputAttachment
+    from tests.utils.artifact_media import make_artifact_media
+
+    png, _, pdf, _ = make_artifact_media('qq-selection')
+    encoded = base64.b64encode(png.data).decode()
+    image_uri = f'data:{png.mime_type};base64,{encoded}'
+    download = AsyncMock(return_value=image_uri)
+    monkeypatch.setattr(image, 'get_qq_official_image_base64', download)
+    bind = AsyncMock(side_effect=AssertionError('Unexpected sandbox acquisition'))
+    monkeypatch.setattr(RunnerBoxService, 'bind', bind)
+    reads = []
+    read = RunInputs.read_content
+
+    async def observed(self, ap, query, run_id, context, ref, **options):
+        reads.append(ref)
+        return await read(self, ap, query, run_id, context, ref, **options)
+
+    monkeypatch.setattr(RunInputs, 'read_content', observed)
+
+    async def probe(ap):
+        fake = await inject_llm_model(ap)
+        binding = make_binding(runner_config={'box-enabled': False})
+
+        async def select(event, selected, expected, payloads):
+            reads.clear()
+            start = len(fake._invoke_payloads)
+
+            def choose(**kwargs):
+                assert 'langbot_read_input_attachment' in {tool.name for tool in kwargs['funcs']}
+                text = '\n'.join(map(message_text, kwargs['messages']))
+                plan, _ = json.JSONDecoder().raw_decode(text[text.index('{"type": "langbot_input_attachments"') :])
+                assert [item['ref'] for item in plan['attachments']] == [f'att-{i + 1}' for i in range(len(payloads))]
+                assert all(payload not in str(kwargs['messages']) for payload in payloads)
+                call = scripted_tool_call('langbot_read_input_attachment', call_id='read')
+                call.tool_calls[0].function.arguments = json.dumps({'ref': selected, 'mode': 'native'})
+                return call
+
+            fake.queue_llm_responses(choose, 'Done.')
+            await run_turn(ap, event, binding)
+            first, second = fake._invoke_payloads[start:]
+            for invocation, wanted in ((first, []), (second, [expected])):
+                media = [
+                    part.image_base64 or part.file_base64
+                    for msg in invocation['messages']
+                    if isinstance(msg.content, list)
+                    for part in msg.content
+                    if part.type in ('image_base64', 'file_base64')
+                ]
+                assert media == wanted
+            assert reads == [selected]
+            assert all(payload not in str(second['messages']) for payload in payloads if payload not in expected)
+
+        for kind in ('C2C_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE', 'GROUP_AT_MESSAGE_CREATE'):
+            for caption in ('', 'look here'):
+                key = f'{kind}-{int(bool(caption))}'
+                raw = QQOfficialEvent(
+                    t=kind,
+                    d_id=key,
+                    user_openid='user',
+                    member_openid='member',
+                    group_openid='group',
+                    timestamp='2026-01-01T00:00:00+0000',
+                    content=caption,
+                    image_attachments='fixture.invalid/image.png',
+                    content_type=png.mime_type,
+                )
+                converted = await QQOfficialEventConverter().target2yiri(raw)
+                assert bool(converted.group) == kind.startswith('GROUP')
+                assert any(isinstance(item, platform_message.At) for item in converted.message_chain) == raw.is_at_bot
+                event = make_event(event_id=key, conversation_id=key, text='')
+                event.input = RuntimeBot._build_agent_input(converted)
+                assert '[attachment att-1: image]' in event.input.text
+                assert ('look here' in event.input.text) == bool(caption)
+                await select(event, 'att-1', image_uri, [encoded])
+        assert download.await_count == 6
+
+        audio = io.BytesIO()
+        with wave.open(audio, 'wb') as wav:
+            wav.setparams((1, 2, 8000, 0, 'NONE', ''))
+            wav.writeframes(b'\x00\x00' * 160)
+        payloads = [base64.b64encode(data).decode() for data in (pdf.data, png.data, audio.getvalue())]
+        for selected, expected in [('att-2', image_uri), ('att-1', 'data:application/pdf;base64,' + payloads[0])]:
+            key = f'mixed-{selected}'
+            event = make_event(event_id=key, conversation_id=key, text='Read one of the three files.')
+            event.input.attachments = [
+                InputAttachment(type='file', name=pdf.filename, mime_type=pdf.mime_type, content=payloads[0]),
+                InputAttachment(type='image', name=png.filename, mime_type=png.mime_type, content=payloads[1]),
+                InputAttachment(type='voice', name='voice.wav', mime_type='audio/wav', content=payloads[2]),
+            ]
+            await select(event, selected, expected, payloads)
+        bind.assert_not_awaited()
+        _assert_tool_schemas_counted(fake)
+
+    local_agent.run(probe)

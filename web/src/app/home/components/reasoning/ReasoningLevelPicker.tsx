@@ -33,6 +33,34 @@ export const REASONING_LEVEL_LABEL_KEYS: Record<ReasoningLevel, string> = {
   max: 'models.reasoningLevels.max',
 };
 
+// An old explicit level can outlive its provider metadata. Keep the reset
+// action available without offering unsupported levels for new configurations.
+export function ResetReasoningLevel({
+  value,
+  onReset,
+}: {
+  value: ReasoningLevel;
+  onReset: () => void;
+}) {
+  const { t } = useTranslation();
+  if (value === 'provider_default') return null;
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="h-auto min-w-0 whitespace-normal text-xs"
+      onClick={onReset}
+    >
+      <span className="text-muted-foreground">
+        {t(REASONING_LEVEL_LABEL_KEYS[value])}
+      </span>
+      <ChevronRight className="size-3 shrink-0" />
+      {t(REASONING_LEVEL_LABEL_KEYS.provider_default)}
+    </Button>
+  );
+}
+
 interface ReasoningLevelPickerProps {
   value: ReasoningLevel;
   levels: ReasoningLevel[];
