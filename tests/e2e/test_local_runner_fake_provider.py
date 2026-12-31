@@ -1450,10 +1450,13 @@ def test_qq_and_mixed_inputs_only_send_selected_bytes(local_agent, monkeypatch):
     from langbot.libs.qq_official_api.qqofficialevent import QQOfficialEvent
     from langbot.pkg.agent.runner.run_inputs import RunInputs
     from langbot.pkg.box.runner import RunnerBoxService
+    from langbot.pkg.pipeline.speech.speech import SpeechRecognitionStage
     from langbot.pkg.platform.adapters.qqofficial.event_converter import QQOfficialEventConverter
     from langbot.pkg.platform.botmgr import RuntimeBot
     from langbot.pkg.storage.artifacts import ArtifactError
     from langbot.pkg.utils import image
+    from langbot_plugin.api.entities.builtin.pipeline.query import Query
+    from langbot_plugin.api.entities.builtin.platform.events import MessageEvent
     from langbot_plugin.api.entities.builtin.platform import message as platform_message
     from langbot_plugin.api.entities.builtin.runner.input import InputAttachment
     from tests.utils.artifact_media import make_artifact_media
@@ -1559,6 +1562,46 @@ def test_qq_and_mixed_inputs_only_send_selected_bytes(local_agent, monkeypatch):
                 InputAttachment(type='voice', name='voice.wav', mime_type='audio/wav', content=payloads[2]),
             ]
             await select(event, selected, expected, payloads)
+        # With transcription enabled, only the ASR provider receives the WAV.
+        ctx = await ap.plugin_connector._current_execution_context()
+        transcript = 'Inspect just the image, please.'
+        transcribe = AsyncMock(return_value=transcript)
+        model = SimpleNamespace(execution_context=ctx, provider=SimpleNamespace(invoke_asr=transcribe))
+        lookup = AsyncMock(return_value=model)
+        monkeypatch.setattr(ap.model_mgr, 'get_asr_model_by_uuid', lookup)
+        chain = platform_message.MessageChain(
+            [
+                platform_message.File(name=pdf.filename, base64=payloads[0]),
+                platform_message.Voice(base64=payloads[2]),
+                platform_message.Image(base64=payloads[1]),
+            ]
+        )
+        query = Query(
+            query_id=1,
+            launcher_type='person',
+            launcher_id='user',
+            sender_id='user',
+            message_event=MessageEvent(type='FriendMessage', message_chain=chain),
+            message_chain=chain,
+            variables={},
+            pipeline_config={'speech': {'speech-recognition': {'enable': True, 'model': 'asr-fixture'}}},
+        )
+        query._execution_context = ctx
+        stage = SpeechRecognitionStage(ap)
+        await stage.initialize(query.pipeline_config)
+        await stage.process(query, 'SpeechRecognitionStage')
+        lookup.assert_awaited_once_with(ctx, 'asr-fixture')
+        transcribe.assert_awaited_once_with(
+            model=model, audio=audio.getvalue(), mime='audio/wav', execution_context=ctx
+        )
+        event = make_event(event_id='mixed-asr', conversation_id='mixed-asr', text='')
+        event.input = RuntimeBot._build_agent_input(query)
+        assert query.variables['voice_transcript'] == transcript
+        assert [item.type for item in event.input.attachments] == ['file', 'image']
+        await select(event, 'att-2', image_uri, payloads[:2])
+        first, second = fake._invoke_payloads[-2:]
+        assert transcript in ' '.join(map(message_text, first['messages']))
+        assert all(payloads[2] not in str(call['messages']) for call in (first, second))
         bind.assert_not_awaited()
         _assert_tool_schemas_counted(fake)
 
